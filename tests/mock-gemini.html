@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>model-response { display: block; }</style></head><body>
+<textarea aria-label="Prompt text input" rows="2" cols="40"></textarea>
+<button aria-label="Send message">Send</button>
+<script>
+  window.chrome = { runtime: { onMessage: { addListener: function (fn) { window.__listener = fn; } } } };
+  document.querySelector('button').addEventListener('click', function () {
+    var v = document.querySelector('textarea').value;
+    document.querySelector('textarea').value = '';
+    var wrap = document.createElement('model-response');
+    wrap.innerHTML = '<div class="thinking"></div><div class="markdown"></div>';
+    document.body.appendChild(wrap);
+    wrap.querySelector('.markdown').textContent = 'partial...';
+    setTimeout(function () {
+      wrap.querySelector('.thinking').remove();
+      wrap.querySelector('.markdown').textContent = 'MOCK ANSWER to: ' + v;
+    }, 600);
+  });
+</script>
+<script src="../extension/content.js"></script>
+<script>
+  setTimeout(function () {
+    window.__listener({ type: 'gemini:prompt', requestId: 't1', text: 'hello world', options: { timeoutMs: 5000 } }, null, function (r) {
+      var pre = document.createElement('pre');
+      pre.id = 'result';
+      pre.textContent = JSON.stringify(r);
+      document.body.appendChild(pre);
+    });
+  }, 100);
+</script>
+</body></html>

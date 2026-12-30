@@ -1,0 +1,89 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>model-response { display: block; } [contenteditable] { border: 1px solid #999; min-height: 40px; width: 500px; }</style></head><body>
+<user-query><span data-at-mention-chip="true"><span class="title">Other Tool</span></span> 先看看环境</user-query>
+<user-query><span data-at-mention-chip="true"><span class="title">LocalMCP</span></span> <span data-at-mention-chip="true"><span class="title">Other Tool</span></span> continue</user-query>
+<user-query>没带连接器的一条</user-query>
+<model-response><div class="markdown">上一轮撞上了单轮调用上限，步骤 1 之后还没做。只要消息里带上 @LocalMCP 我就继续。</div></model-response>
+<div id="chat"></div>
+<div class="ql-editor" contenteditable="true" role="textbox"></div>
+<button aria-label="Send message">Send</button>
+<div id="menu" role="listbox" style="display:none"><div role="option">Other Tool</div><div role="option">LocalMCP</div></div>
+<script>
+  var sent = [], notes = [];
+  var data = { goalConfig: { idleMs: 300, cooldownMs: 100, mention: '' } };
+  window.chrome = {
+    runtime: { onMessage: { addListener: function () {} }, sendMessage: function (m, cb) { notes.push(m); if (cb) cb(); } },
+    storage: { local: {
+      get: function (k, cb) { var r = {}; r[k] = data[k]; cb(r); },
+      set: function (o) { Object.assign(data, o); },
+      remove: function (k) { delete data[k]; }
+    } }
+  };
+  var replies = [
+    '步骤 1 已提交，步骤 2 做了一半，配额又用完了。',
+    '步骤 2 完成，还差步骤 3 验收。',
+    '步骤 3 全量验收通过，清理完成。\nGOAL_STATUS: COMPLETE'
+  ];
+  var editor = document.querySelector('.ql-editor'), menu = document.getElementById('menu');
+  editor.addEventListener('input', function () {
+    menu.style.display = /@[\w ]*$/.test(editor.innerText.trim()) && true ? 'block' : 'none';
+  });
+  menu.addEventListener('click', function (e) {
+    editor.querySelectorAll('.chip').forEach(function (c) { c.setAttribute('data-keep', '1'); });
+    var kept = Array.prototype.map.call(editor.querySelectorAll('.chip'), function (c) { return c.outerHTML + '&nbsp;'; }).join('');
+    editor.innerHTML = kept + '<span class="chip" contenteditable="false">@' + e.target.textContent + '</span>&nbsp;';
+    menu.style.display = 'none';
+  });
+  document.querySelector('button').addEventListener('click', function () {
+    sent.push({ chip: Array.prototype.map.call(editor.querySelectorAll('.chip'), function (c) { return c.textContent; }).join('+'), text: editor.innerText });
+    // like the real page: the sent message is a button labelled with the whole message text,
+    // and that text contains the word "stopped"
+    var mine = document.createElement('user-query');
+    var label = document.createElement('button');
+    label.setAttribute('aria-label', editor.innerText);
+    label.textContent = 'You said';
+    mine.appendChild(label);
+    document.getElementById('chat').appendChild(mine);
+    editor.innerHTML = '';
+    var wrap = document.createElement('model-response');
+    wrap.innerHTML = '<div class="thinking"></div><div class="markdown"></div>';
+    document.getElementById('chat').appendChild(wrap);
+    wrap.querySelector('.markdown').textContent = '正在执行…';
+    setTimeout(function () {
+      wrap.querySelector('.thinking').remove();
+      wrap.querySelector('.markdown').innerText = replies[Math.min(sent.length, replies.length) - 1];
+    }, 700);
+  });
+</script>
+<script src="../extension/content.js"></script>
+<script src="../extension/goal-core.js"></script>
+<script src="../extension/goal.js"></script>
+<script>
+  setTimeout(function () { __geminiGoal.start('把步骤 1、2、3 全部跑完并通过验收'); }, 200);
+  var dragged = '';
+  setTimeout(function () {
+    var root = document.getElementById('gemini-goal-panel').shadowRoot, head = root.querySelector('.head'), box = root.querySelector('.box');
+    var r = box.getBoundingClientRect();
+    function fire(type, x, y) { head.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: x, clientY: y, pointerId: 1 })); }
+    fire('pointerdown', r.left + 5, r.top + 5); fire('pointermove', r.left - 195, r.top - 95); fire('pointerup', r.left - 195, r.top - 95);
+    var n = box.getBoundingClientRect();
+    fire('pointerdown', n.left + 5, n.top + 5); fire('pointerup', n.left + 5, n.top + 5);
+    var open = box.getBoundingClientRect();
+    fire('pointerdown', open.left + 5, open.top + 5); fire('pointerup', open.left + 5, open.top + 5);
+    var back = box.getBoundingClientRect();
+    var corner = Math.round(open.right - n.right) + ',' + Math.round(open.bottom - n.bottom) + ',' + Math.round(back.left - n.left) + ',' + Math.round(back.top - n.top) + ',' + (open.width > n.width);
+    dragged = corner + ';' + Math.round(n.left - r.left) + ',' + Math.round(n.top - r.top) + ',' + (box.classList.contains('min') ? 'min' : 'open') + ',' + JSON.stringify(data.goalPanelPos ? 'saved' : 'unsaved');
+  }, 400);
+  var timer = setInterval(function () {
+    var g = __geminiGoal.state();
+    if (!g || g.status === 'active') return;
+    clearInterval(timer);
+    var pre = document.createElement('pre');
+    pre.id = 'result';
+    pre.textContent = JSON.stringify({ dragged: dragged, boxes: Array.prototype.map.call(document.getElementById('gemini-goal-panel').shadowRoot.querySelectorAll('.conns input'), function (b) { return b.value + (b.checked ? '=on' : '=off'); }), status: g.status, turns: g.turns, note: g.note, notes: notes.length, sent: sent.map(function (s) {
+      return { chip: s.chip, objective: s.text.indexOf('步骤 1') !== -1, rules: s.text.indexOf('GOAL_STATUS: BLOCKED') !== -1, lines: s.text.split('\n').length };
+    }) });
+    document.body.appendChild(pre);
+  }, 300);
+</script>
+</body></html>

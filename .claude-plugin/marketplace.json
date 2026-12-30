@@ -1,0 +1,27 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "gemini-web-bridge",
+  "description": "Gemini web Task subagents, file-backed local multi-agent swarm (alternative to /swarm), and local OpenAI-compatible API bridge.",
+  "owner": {
+    "name": "gemini-web-bridge"
+  },
+  "plugins": [
+    {
+      "name": "gemini-agent",
+      "description": "Use logged-in Gemini web Task sessions (with any local shell MCP connector such as LocalMCP) as autonomous subagents or a file-backed local multi-agent swarm — a zero-token-burn alternative to /swarm.",
+      "version": "0.9.17",
+      "author": {
+        "name": "gemini-web-bridge"
+      },
+      "source": "./",
+      "category": "productivity",
+      "keywords": [
+        "gemini",
+        "gemini-agent",
+        "subagent",
+        "swarm",
+        "multi-agent"
+      ]
+    }
+  ]
+}

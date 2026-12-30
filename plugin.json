@@ -1,0 +1,13 @@
+{
+  "name": "gemini-agent",
+  "displayName": "Gemini Agent",
+  "description": "Use logged-in Gemini web Task sessions (with any local shell MCP connector such as LocalMCP) as autonomous subagents or a file-backed local multi-agent swarm — a zero-token-burn alternative to /swarm.",
+  "version": "0.9.17",
+  "logo": "extension/icon.png",
+  "author": "gemini-web-bridge",
+  "suggestedPrompts": [
+    "Start a gemini-agent swarm with 2 workers to investigate and fix the failing tests",
+    "Delegate this self-contained task to a gemini-agent neon subagent and verify its diff",
+    "Check status of active gemini-agent sessions and swarm boards"
+  ]
+}

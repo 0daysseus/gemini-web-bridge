@@ -1,0 +1,16 @@
+{
+  "name": "gemini-agent",
+  "version": "0.9.17",
+  "description": "Use logged-in Gemini web Task sessions (with any local shell MCP connector such as LocalMCP) as autonomous subagents or a file-backed local multi-agent swarm — a zero-token-burn alternative to /swarm.",
+  "author": {
+    "name": "gemini-web-bridge"
+  },
+  "keywords": [
+    "gemini",
+    "gemini-agent",
+    "subagent",
+    "swarm",
+    "multi-agent",
+    "openai-bridge"
+  ]
+}

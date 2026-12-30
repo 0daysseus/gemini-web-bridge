@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini API Bridge",
+  "short_name": "Gemini Bridge",
+  "version": "0.9.17",
+  "description": "Use the logged-in Gemini web UI as a local OpenAI-compatible API.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7QeDwXbf29q3JWofOFO7UZIk9xy+WwraLp+yAnhx212MX07Vy2lb2yvSyMF0NlVt21BxxDNoZPnXxG0n9c12fsKEHUzAon1CzA0NTGfrkign2n6gmxNz0YtwGV8tH7re+eEdWKZZD/dwDl7DbQZuwgkjnzXRL6WW7Cc66e8/iR3ThhfKQ0neb1CB8UqdtzjoMGNHWpwgx9N/pFXuHlqfQaYi1E+dnGypBgHHUbcXEpe900T+aPjVTvYDEgouHZ3UmUnc9wq3FfXXMiv7FEZvS9k0wFjCIiH94nHdM4D8NrEJQTd+SdoGtTKnSbNJdF5OcQiF5sBk96XhFi31HlMn2QIDAQAB",
+  "icons": {
+    "128": "icon.png"
+  },
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "storage",
+    "notifications",
+    "scripting", "alarms"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Gemini API Bridge"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "content.js",
+        "goal-core.js",
+        "goal.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

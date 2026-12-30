@@ -1,0 +1,827 @@
+#!/usr/bin/env node
+'use strict';
+// gemini-agent: use Gemini web "task" conversations as subagents, or coordinate a file-backed
+// multi-agent swarm (board.jsonl + roster.json + plan.json + daemon-side board-router).
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const Store = require(path.join(__dirname, '../lib/swarm-store.cjs'));
+
+const USAGE = `gemini-agent: Gemini web Task subagents & file-backed local swarm
+
+Subagent commands:
+  gemini-agent run [options] <task | ->     start a session and wait until it finishes
+      -d, --detach            print the session id and return at once
+      --name <label>          shown by "list"
+      --model <name>          carbon (default, or GEMINI_AGENT_MODEL / config.defaultModel) | neon | hydrogen | auto
+      --connectors "A, B"     default: GEMINI_AGENT_CONNECTORS / config.defaultConnectors / goal panel
+      --mode task|chat        default task
+      --max-turns <n>         turn budget; 0 = none (default: the goal panel's setting)
+  gemini-agent send <id> <message | ->      follow-up, or a steer while it is running; waits
+      --goal <objective>      replace the session's objective with this one
+      --model <name>          switch model for this and subsequent turns
+      -d, --detach
+  gemini-agent wait <id>                    wait until the session finishes, print its result
+  gemini-agent status <id>                  state now, and the tail of what is on the page
+  gemini-agent result <id> [--all]          last reply (--all: the last few replies)
+  gemini-agent list [--all]                 sessions (--all: goals started in the panel too)
+  gemini-agent stop <id>                    stop the running reply and pause the goal
+  gemini-agent resume <id> [-d]             continue a stopped or closed session
+  gemini-agent close <id> [--forget]        close the page (--forget: drop the session record)
+  gemini-agent reload-extension             reload the extension and restart the local bridge service
+
+Swarm commands (file-backed multi-agent bus; defaults to --model neon):
+  gemini-agent swarm init --dir <path|name> --goal <text> [--model neon] [--max-tabs 2] [--debounce 6] [--send-gap 15] [--connectors "A, B"] [--max-turns 0]
+  gemini-agent swarm add --dir <path|name> --name <worker> [--model neon] [--worktree <path>] [--files <a,b>] [--allow-overlap] [--no-start] <brief | ->
+  gemini-agent swarm status --dir <path|name> [--json]
+  gemini-agent swarm send --dir <path|name> <worker> [--urgent] [--goal <obj>] <text | ->
+  gemini-agent swarm plan --dir <path|name> [set <json|-> | thread <title> --owner <w> --status <st> --summary <txt>]
+  gemini-agent swarm model --dir <path|name> <worker|all> <model>
+  gemini-agent swarm stop --dir <path|name> <worker|all>
+  gemini-agent swarm resume --dir <path|name> <worker>
+  gemini-agent swarm kill --dir <path|name> <worker|all> [--forget] [--close-swarm]
+  gemini-agent swarm close --dir <path|name> [--forget]
+  gemini-agent swarm flush [--dir <path|name>]
+  gemini-agent swarm ls [--json]
+
+Board commands (usable by coordinator or Gemini workers via any local shell MCP connector; works offline):
+  gemini-agent board post --dir <path|name> --from <name> [--to <a,b>] [--kind note|brief|done|blocked|review] [--urgent] [--artifact <path>] <text | ->
+  gemini-agent board read --dir <path|name> [--since <seq>] [--seqs 1,2,3] [--limit 20] [--from <name>] [--mention <name>] [--mark <member>] [--json]
+  gemini-agent board wait --dir <path|name> [--for <name>] [--since <seq>] [--timeout <minutes>] [--json]
+
+  common: --timeout <minutes> for waiting, --json (every command), -- ends the options
+  <task>, <message>, <brief>, and <text> may be "-" to read standard input.
+  exit code: 0 complete, 2 blocked, 3 paused or budget used up, 124 wait timed out, 1 error`;
+
+const STATE = process.env.GEMINI_BRIDGE_STATE || path.join(os.homedir(), '.config/gemini-web-bridge');
+const VALUE_FLAGS = new Set([
+  '--name', '--model', '--connectors', '--mode', '--max-turns', '--goal', '--timeout',
+  '--dir', '--from', '--to', '--kind', '--artifact', '--since', '--seqs', '--limit',
+  '--mark', '--mention', '--for', '--worktree', '--files', '--max-tabs', '--debounce',
+  '--send-gap', '--owner', '--status', '--summary', '--id'
+]);
+const MULTI_FLAGS = new Set(['--artifact', '--files']);
+const BOOL_FLAGS = new Set([
+  '--json', '--all', '--forget', '--help', '--urgent', '--steer',
+  '--allow-overlap', '--no-start', '--no-route', '--force', '--close-swarm'
+]);
+const EXIT = { complete: 0, blocked: 2 };
+
+function parse(argv) {
+  const flags = {}, rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') { rest.push(...argv.slice(i + 1)); break; }
+    if (VALUE_FLAGS.has(a)) {
+      const k = a.slice(2);
+      const v = argv[++i];
+      if (MULTI_FLAGS.has(a)) {
+        flags[k] = flags[k] || [];
+        flags[k].push(v);
+      } else {
+        flags[k] = v;
+      }
+    } else if (a === '-d' || a === '--detach') {
+      flags.detach = true;
+    } else if (BOOL_FLAGS.has(a)) {
+      flags[a.slice(2)] = true;
+    } else {
+      rest.push(a);
+    }
+  }
+  return { flags, rest };
+}
+
+function readConfig() {
+  try { return JSON.parse(fs.readFileSync(path.join(STATE, 'config.json'), 'utf8')); }
+  catch { return {}; }
+}
+
+function defaultRunModel() {
+  return process.env.GEMINI_AGENT_MODEL || readConfig().defaultModel || 'carbon';
+}
+
+function defaultConnectors() {
+  if (process.env.GEMINI_AGENT_CONNECTORS !== undefined) return process.env.GEMINI_AGENT_CONNECTORS;
+  const c = readConfig().defaultConnectors;
+  if (c === undefined) return undefined;
+  return Array.isArray(c) ? c.join(', ') : String(c);
+}
+
+function base() {
+  return process.env.GEMINI_BRIDGE_URL || 'http://127.0.0.1:' + fs.readFileSync(path.join(STATE, 'port'), 'utf8').trim();
+}
+
+function authHeaders() {
+  const headers = { 'content-type': 'application/json' };
+  const key = process.env.GEMINI_BRIDGE_KEY || readConfig().key;
+  if (key) headers.authorization = 'Bearer ' + key;
+  return headers;
+}
+
+async function apiRequest(method, urlPath, args) {
+  const opts = { method, headers: authHeaders() };
+  if (method !== 'GET') opts.body = JSON.stringify(args || {});
+  const r = await fetch(base() + urlPath, opts);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error ? j.error.message : 'HTTP ' + r.status);
+  return j;
+}
+
+function call(op, args) { return apiRequest('POST', '/agent/' + op, args); }
+
+// "0123456789abcdef", "app/0123…" or the page address -> the conversation key "app/0123…"
+function keyOf(id) {
+  const m = /(?:^|\/)([0-9a-f]{8,})(?:[/?#]|$)/i.exec(String(id || ''));
+  if (!m) throw new Error('not a session id: ' + id);
+  return 'app/' + m[1];
+}
+function idOf(key) { return String(key || '').replace(/^app\//, ''); }
+
+function text(arg) {
+  const t = arg === '-' || arg === undefined ? fs.readFileSync(0, 'utf8') : arg;
+  if (!String(t).trim()) throw new Error('empty message');
+  return String(t).trim();
+}
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+function note(line) { process.stderr.write('[gemini-agent] ' + line + '\n'); }
+
+function splitList(multi) {
+  if (!multi) return [];
+  const arr = Array.isArray(multi) ? multi : [multi];
+  return arr.flatMap(s => String(s || '').split(/[,，\n]/)).map(s => s.trim()).filter(Boolean);
+}
+
+function header(key, goal) {
+  return '[gemini-agent] session=' + idOf(key) + ' status=' + goal.status + ' turns=' + goal.turns +
+    (goal.note ? ' note=' + JSON.stringify(goal.note) : '') + ' url=https://gemini.google.com/' + key;
+}
+function replies(goal, fromTurn) {
+  const list = (goal.replies || []).filter(r => r.turn >= fromTurn);
+  if (list.length <= 1) return list.map(r => r.text).join('');
+  return list.map(r => '--- turn ' + r.turn + ' ---\n' + r.text).join('\n\n');
+}
+
+// Wait until the goal has left "active", then print the replies from `fromTurn` on (the last one by default).
+async function wait(key, flags, fromTurn) {
+  const deadline = flags.timeout ? Date.now() + Number(flags.timeout) * 60000 : Infinity;
+  let shown = '', misses = 0, s;
+  for (;;) {
+    try { s = await call('status', { key }); misses = 0; }
+    catch (e) {
+      if (/no such session/.test(e.message) || ++misses > 24) throw e;
+      await sleep(5000);
+      continue;
+    }
+    if (s.goal.status !== 'active') break;
+    const line = 'turn ' + s.goal.turns + ': ' + (s.page ? (s.page.asking ? 'Gemini 在等确认' : s.page.waiting || '已发送，等待回复') : '页面未打开，等待重开');
+    if (line !== shown) { shown = line; note(line); }
+    if (Date.now() > deadline) {
+      if (flags.json) console.log(JSON.stringify({ session: idOf(key), status: s.goal.status, turns: s.goal.turns, note: s.goal.note, timedOut: true, open: s.open, page: s.page, replies: [] }));
+      else console.log(header(key, s.goal) + ' (still running: wait timed out)');
+      return 124;
+    }
+    await sleep(Math.min(5000, Math.max(200, deadline - Date.now())));
+  }
+  if (flags.json) console.log(JSON.stringify({ session: idOf(key), status: s.goal.status, turns: s.goal.turns, note: s.goal.note, replies: (s.goal.replies || []).filter(r => r.turn >= (fromTurn || 0)) }));
+  else console.log(header(key, s.goal) + '\n\n' + (fromTurn ? replies(s.goal, fromTurn) : ((s.goal.replies || []).slice(-1)[0] || { text: '' }).text));
+  return s.goal.status in EXIT ? EXIT[s.goal.status] : 3;
+}
+
+// ---- Board subcommands (file-backed, works offline) ------------------------
+const BOARD_CMDS = {
+  async post(flags, rest) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const body = text(rest[0]);
+    const entry = Store.appendBoard(dir, {
+      from: flags.from || 'coordinator',
+      to: flags.to,
+      kind: flags.kind || 'note',
+      urgent: !!(flags.urgent || flags.steer),
+      artifacts: splitList(flags.artifact),
+      text: body
+    });
+    if (flags.json) console.log(JSON.stringify(entry));
+    else console.log('#' + entry.seq);
+    return 0;
+  },
+
+  async read(flags) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const seqs = flags.seqs ? String(flags.seqs).split(',').map(s => Number(s.trim())).filter(Number.isFinite) : undefined;
+    const res = Store.readBoard(dir, {
+      since: flags.since !== undefined ? Number(flags.since) : undefined,
+      seqs,
+      limit: flags.limit !== undefined ? Number(flags.limit) : 20,
+      from: flags.from,
+      mention: flags.mention
+    });
+    if (flags.mark && fs.existsSync(Store.paths(dir).roster)) {
+      const target = String(flags.mark).trim().toLowerCase();
+      Store.updateRoster(dir, r => {
+        if (r.members && r.members[target]) {
+          r.members[target].last_read_seq = Math.max(r.members[target].last_read_seq || 0, res.head);
+        }
+      });
+    }
+    if (flags.json) { console.log(JSON.stringify(res)); return 0; }
+    if (!res.messages.length) {
+      console.log('(no messages; head #' + res.head + ')');
+      return 0;
+    }
+    console.log(res.messages.map(Store.formatBoardLine).join('\n\n'));
+    return 0;
+  },
+
+  async wait(flags) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const forName = flags.for ? String(flags.for).replace(/^@+/, '').trim().toLowerCase() : '';
+    let since = flags.since !== undefined ? Number(flags.since) : undefined;
+    if (since === undefined) {
+      if (forName && fs.existsSync(Store.paths(dir).roster)) {
+        const r = Store.readRoster(dir);
+        since = (r.members && r.members[forName] && r.members[forName].last_read_seq) || 0;
+      } else {
+        since = Store.boardHead(dir);
+      }
+    }
+    const deadline = flags.timeout ? Date.now() + Number(flags.timeout) * 60000 : Infinity;
+
+    const check = () => {
+      const res = Store.readBoard(dir, { since, limit: 0 });
+      const hits = forName
+        ? res.messages.filter(m =>
+            String(m.from || '').toLowerCase() !== forName &&
+            Array.isArray(m.mentions) &&
+            (m.mentions.includes(forName) || m.mentions.includes('all'))
+          )
+        : res.messages;
+      return { hits, head: res.head };
+    };
+
+    const first = check();
+    if (first.hits.length) {
+      if (forName && fs.existsSync(Store.paths(dir).roster)) {
+        Store.updateRoster(dir, r => {
+          if (r.members[forName]) r.members[forName].last_read_seq = Math.max(r.members[forName].last_read_seq || 0, first.head);
+        });
+      }
+      if (flags.json) console.log(JSON.stringify({ messages: first.hits, head: first.head }));
+      else console.log(first.hits.map(Store.formatBoardLine).join('\n\n'));
+      return 0;
+    }
+
+    return new Promise(resolve => {
+      let watcher = null;
+      let poll = null;
+      let timeoutTimer = null;
+      let done = false;
+      const finish = (code, payload) => {
+        if (done) return;
+        done = true;
+        if (watcher) { try { watcher.close(); } catch {} }
+        if (poll) clearInterval(poll);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (code === 0 && forName && fs.existsSync(Store.paths(dir).roster)) {
+          try {
+            Store.updateRoster(dir, r => {
+              if (r.members[forName]) r.members[forName].last_read_seq = Math.max(r.members[forName].last_read_seq || 0, payload.head);
+            });
+          } catch {}
+        }
+        if (flags.json) console.log(JSON.stringify(payload));
+        else if (code === 0) console.log(payload.messages.map(Store.formatBoardLine).join('\n\n'));
+        else console.log('(board wait timed out; head #' + payload.head + ')');
+        resolve(code);
+      };
+      const probe = () => {
+        const cur = check();
+        if (cur.hits.length) finish(0, { messages: cur.hits, head: cur.head });
+      };
+      try {
+        watcher = fs.watch(path.resolve(dir), { persistent: true }, () => probe());
+      } catch { /* fallback to polling */ }
+      poll = setInterval(probe, 1000);
+      if (Number.isFinite(deadline)) {
+        const ms = Math.max(10, deadline - Date.now());
+        timeoutTimer = setTimeout(() => finish(124, { messages: [], head: Store.boardHead(dir), timedOut: true }), ms);
+      }
+    });
+  }
+};
+
+// ---- Swarm subcommands -----------------------------------------------------
+async function bestEffortBridge(method, urlPath, body) {
+  try { return await apiRequest(method, urlPath, body); }
+  catch (e) { return { _offline: true, error: e.message }; }
+}
+
+const SWARM_CMDS = {
+  async init(flags) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const roster = Store.initSwarm(dir, {
+      id: flags.id || flags.name,
+      goal: flags.goal || '',
+      model: flags.model || 'neon',
+      connectors: flags.connectors !== undefined ? flags.connectors : defaultConnectors(),
+      mode: flags.mode || 'task',
+      maxTurns: flags['max-turns'],
+      maxTabs: flags['max-tabs'],
+      debounceMs: flags.debounce !== undefined ? Number(flags.debounce) * 1000 : undefined,
+      minSendGapMs: flags['send-gap'] !== undefined ? Number(flags['send-gap']) * 1000 : undefined,
+      autoRoute: !flags['no-route'],
+      force: !!flags.force,
+      stateDir: STATE
+    });
+    const reg = await bestEffortBridge('POST', '/swarm/register', { dir });
+    if (flags.json) {
+      console.log(JSON.stringify({ dir, roster, router: reg }));
+      return 0;
+    }
+    console.log('swarm initialized: ' + dir);
+    console.log('  id=' + roster.id + ' model=' + roster.config.default_model + ' max_tabs=' + roster.config.max_active_tabs +
+      ' debounce=' + (roster.config.debounce_ms / 1000) + 's send_gap=' + (roster.config.min_send_gap_ms / 1000) + 's');
+    if (reg._offline) note('bridge not reachable (registered on disk; router will watch once bridge is up)');
+    else note('registered with live board-router');
+    return 0;
+  },
+
+  async add(flags, rest) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const roster = Store.readRoster(dir);
+    const name = Store.validateWorkerName(flags.name);
+    const existing = roster.members && roster.members[name];
+    if (existing && existing.status !== 'killed' && !flags.force) {
+      throw new Error('worker "' + name + '" already exists (status=' + existing.status + '); use swarm send or kill it first');
+    }
+    const worktree = flags.worktree ? path.resolve(flags.worktree) : '';
+    const files = splitList(flags.files);
+    if (!flags['allow-overlap']) {
+      const conflicts = Store.findFileOverlaps(roster, worktree, files, name);
+      if (conflicts.length) {
+        const desc = conflicts.map(c => `"${c.requested}" overlaps ${c.member}'s "${c.existing}"`).join('; ');
+        throw new Error('file fence conflict: ' + desc + ' (pass --allow-overlap to override)');
+      }
+    }
+    const rawBrief = text(rest[0]);
+    const model = String(flags.model || (roster.config && roster.config.default_model) || 'neon').trim().toLowerCase();
+    const connectors = flags.connectors !== undefined ? flags.connectors : (roster.config && roster.config.connectors ? roster.config.connectors : defaultConnectors());
+    const mode = flags.mode || (roster.config && roster.config.mode) || 'task';
+    const maxTurns = flags['max-turns'] !== undefined
+      ? Math.max(0, Math.floor(Number(flags['max-turns']) || 0))
+      : (roster.config && roster.config.max_turns ? roster.config.max_turns : undefined);
+
+    const expectedSeq = Store.boardHead(dir) + 1;
+    const fullObjective = Store.buildWorkerBrief({
+      dir,
+      swarmId: roster.id,
+      name,
+      worktree,
+      files,
+      brief: rawBrief,
+      briefSeq: expectedSeq
+    });
+
+    let started = null;
+    if (!flags['no-start']) {
+      const startArgs = {
+        objective: fullObjective,
+        model,
+        mode,
+        name: roster.id + ':' + name,
+        mention: connectors
+      };
+      if (maxTurns !== undefined) startArgs.maxTurns = maxTurns;
+      started = await call('start', startArgs);
+    }
+
+    const briefEntry = Store.appendBoard(dir, {
+      from: 'coordinator',
+      to: [name],
+      kind: 'brief',
+      text: '@' + name + ' ' + rawBrief
+    });
+
+    const now = Store.nowIso();
+    const member = {
+      name,
+      role: 'worker',
+      session_id: started ? idOf(started.key) : '',
+      key: started ? started.key : '',
+      url: started ? started.url : '',
+      model,
+      actual_model: started ? (started.model || model) : model,
+      worktree,
+      files,
+      brief_seq: briefEntry.seq,
+      status: started ? 'active' : 'pending',
+      last_read_seq: briefEntry.seq,
+      last_delivered_seq: briefEntry.seq,
+      last_post_seq: 0,
+      last_routed_at: started ? Date.now() : 0,
+      last_seen_session_status: started ? 'active' : 'pending',
+      last_reply_hash: '',
+      turns: started ? 1 : 0,
+      open: !!started,
+      created_at: now,
+      updated_at: now
+    };
+    Store.updateRoster(dir, r => { r.members[name] = member; });
+    await bestEffortBridge('POST', '/swarm/register', { dir });
+
+    if (flags.json) {
+      console.log(JSON.stringify({ name, brief_seq: briefEntry.seq, member, started }));
+      return 0;
+    }
+    if (started) {
+      note('worker ' + name + ' started: session=' + member.session_id + ' model=' + (started.model || model) +
+        ' connectors=' + ((started.connectors || []).join(' + ') || 'none') +
+        (started.picked || !(started.connectors || []).length ? '' : ' (NOT attached)') + ' brief=#' + briefEntry.seq);
+      console.log(member.session_id);
+    } else {
+      console.log('worker ' + name + ' registered (--no-start), brief=#' + briefEntry.seq);
+    }
+    return 0;
+  },
+
+  async status(flags) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const roster = Store.readRoster(dir);
+    const plan = Store.readPlan(dir);
+    const allBoard = Store.readAllBoard(dir);
+    const head = allBoard.length ? allBoard[allBoard.length - 1].seq : 0;
+
+    let liveMap = new Map();
+    let routerStatus = null;
+    const liveList = await bestEffortBridge('POST', '/agent/list', {});
+    if (!liveList._offline && Array.isArray(liveList.sessions)) {
+      liveMap = new Map(liveList.sessions.map(s => [s.key, s]));
+    }
+    const rstat = await bestEffortBridge('GET', '/swarm/router');
+    if (!rstat._offline) routerStatus = rstat;
+
+    const rows = Object.values(roster.members || {}).map(m => {
+      const live = m.key ? liveMap.get(m.key) : null;
+      const delivered = Number(m.last_delivered_seq || 0);
+      const unread = m.role === 'coordinator'
+        ? allBoard.filter(e => e.seq > (m.last_read_seq || 0) && e.from !== 'coordinator' && Array.isArray(e.mentions) && (e.mentions.includes('coordinator') || e.mentions.includes('all'))).length
+        : allBoard.filter(e => e.seq > delivered && e.from !== m.name && Array.isArray(e.mentions) && (e.mentions.includes(m.name) || e.mentions.includes('all'))).length;
+      return {
+        name: m.name,
+        role: m.role || 'worker',
+        session_id: m.session_id || '',
+        model: (live && live.model) || m.actual_model || m.model || '',
+        status: live ? live.status : (m.status || 'unknown'),
+        turns: live ? live.turns : (m.turns || 0),
+        open: live ? !!live.open : false,
+        delivered_seq: delivered,
+        post_seq: m.last_post_seq || 0,
+        unread,
+        files: m.files || [],
+        worktree: m.worktree || '',
+        last_error: m.last_error || ''
+      };
+    });
+
+    if (flags.json) {
+      console.log(JSON.stringify({ dir, id: roster.id, goal: roster.goal, config: roster.config, head, router: routerStatus, members: rows, plan }));
+      return 0;
+    }
+
+    console.log(`swarm ${roster.id} (${dir})`);
+    if (roster.goal) console.log('goal: ' + roster.goal);
+    const activeTabs = rows.filter(r => r.role !== 'coordinator' && r.status === 'active').length;
+    console.log(`board: head #${head} | model: ${roster.config.default_model} | active: ${activeTabs}/${roster.config.max_active_tabs} | router: ${routerStatus ? (routerStatus.started ? 'running (queue=' + routerStatus.queueDepth + ')' : 'stopped') : 'offline'}`);
+    console.log('');
+    for (const r of rows) {
+      if (r.role === 'coordinator') {
+        console.log(`  coordinator   (local)           unread=${r.unread}  last_post=#${r.post_seq}`);
+        continue;
+      }
+      const tab = r.open ? 'open' : 'closed';
+      const filesStr = r.files.length ? '  files=[' + r.files.join(',') + ']' : '';
+      const errStr = r.last_error ? '  ERR=' + r.last_error : '';
+      console.log(`  ${r.name.padEnd(14)} ${r.status.padEnd(14)} ${(r.model || '-').padEnd(8)} ${('t' + r.turns).padEnd(4)} ${tab.padEnd(6)} ${r.session_id.padEnd(16)} deliv=#${r.delivered_seq} unread=${r.unread}${filesStr}${errStr}`);
+    }
+    if (plan.threads && plan.threads.length) {
+      console.log('\nplan:');
+      for (const t of plan.threads) {
+        console.log(`  [${t.status}] ${t.name}${t.owner ? ' (@' + t.owner + ')' : ''}${t.summary ? ' — ' + t.summary : ''}`);
+      }
+    }
+    return 0;
+  },
+
+  async send(flags, rest) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const target = String(rest[0] || '').replace(/^@+/, '').trim().toLowerCase();
+    if (!target) throw new Error('worker name required');
+    const roster = Store.readRoster(dir);
+    const m = roster.members && roster.members[target];
+    if (!m || m.role === 'coordinator') throw new Error('no such worker in roster: ' + target);
+    if (m.status === 'killed') throw new Error('worker "' + target + '" is killed');
+    const body = text(rest[1]);
+    const urgent = !!(flags.urgent || flags.steer);
+    const prefix = new RegExp('(?:^|\\s)@' + target + '\\b', 'i').test(body) ? '' : '@' + target + ' ';
+    const entry = Store.appendBoard(dir, {
+      from: flags.from || 'coordinator',
+      to: [target],
+      kind: flags.kind || 'note',
+      urgent,
+      artifacts: splitList(flags.artifact),
+      text: prefix + body
+    });
+    // If paused, unpause so router or direct send can deliver.
+    if (m.status === 'paused') {
+      Store.updateRoster(dir, r => { if (r.members[target]) r.members[target].status = 'idle'; });
+    }
+    let routed = null;
+    if (flags.goal && m.key) {
+      // Explicit --goal override sends directly with custom objective and advances delivered cursor.
+      const r = await call('send', { key: m.key, text: prefix + body, objective: flags.goal, model: flags.model || m.model });
+      Store.updateRoster(dir, ro => {
+        if (ro.members[target]) {
+          ro.members[target].last_delivered_seq = Math.max(ro.members[target].last_delivered_seq || 0, entry.seq);
+          ro.members[target].last_routed_at = Date.now();
+          ro.members[target].status = 'active';
+        }
+      });
+      routed = { direct: true, turn: r.turn };
+    } else if (urgent) {
+      routed = await bestEffortBridge('POST', '/swarm/flush', { dir });
+    }
+    if (flags.json) console.log(JSON.stringify({ entry, routed }));
+    else console.log('#' + entry.seq + (urgent ? ' (urgent flush requested)' : ' (queued for board-router)'));
+    return 0;
+  },
+
+  async plan(flags, rest) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const sub = rest[0];
+    if (!sub || sub === 'show') {
+      const p = Store.readPlan(dir);
+      if (flags.json) console.log(JSON.stringify(p));
+      else {
+        console.log('goal: ' + (p.goal || '(unset)'));
+        for (const t of p.threads || []) {
+          console.log(`  [${t.status}] ${t.name}${t.owner ? ' (@' + t.owner + ')' : ''}${t.summary ? ' — ' + t.summary : ''}`);
+        }
+      }
+      return 0;
+    }
+    if (sub === 'set') {
+      const raw = text(rest[1]);
+      const obj = JSON.parse(raw);
+      const saved = Store.writePlan(dir, obj);
+      if (flags.json) console.log(JSON.stringify(saved));
+      else console.log('plan updated (' + saved.threads.length + ' threads)');
+      return 0;
+    }
+    if (sub === 'thread') {
+      const title = rest[1];
+      if (!title) throw new Error('thread name required');
+      const saved = Store.upsertPlanThread(dir, {
+        name: title,
+        owner: flags.owner,
+        status: flags.status,
+        summary: flags.summary
+      });
+      if (flags.json) console.log(JSON.stringify(saved));
+      else console.log('plan thread updated: ' + title);
+      return 0;
+    }
+    throw new Error('unknown plan action: ' + sub + ' (use show | set | thread)');
+  },
+
+  async model(flags, rest) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const target = String(rest[0] || '').trim().toLowerCase();
+    const model = String(rest[1] || '').trim().toLowerCase();
+    if (!target || !model) throw new Error('usage: gemini-agent swarm model --dir <dir> <worker|all> <model>');
+    const updated = [];
+    Store.updateRoster(dir, r => {
+      if (target === 'all') {
+        r.config.default_model = model;
+        for (const m of Object.values(r.members || {})) {
+          if (m.role !== 'coordinator' && m.status !== 'killed') { m.model = model; updated.push(m.name); }
+        }
+      } else {
+        const m = r.members && r.members[target];
+        if (!m || m.role === 'coordinator') throw new Error('no such worker: ' + target);
+        m.model = model;
+        updated.push(target);
+      }
+    });
+    if (flags.json) console.log(JSON.stringify({ target, model, updated }));
+    else console.log('model set to ' + model + ' for: ' + (updated.join(', ') || '(config default only)'));
+    return 0;
+  },
+
+  async stop(flags, rest) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const target = String(rest[0] || '').trim().toLowerCase();
+    if (!target) throw new Error('usage: gemini-agent swarm stop --dir <dir> <worker|all>');
+    const roster = Store.readRoster(dir);
+    const names = target === 'all'
+      ? Object.values(roster.members || {}).filter(m => m.role !== 'coordinator' && m.status !== 'killed').map(m => m.name)
+      : [target];
+    const results = [];
+    for (const n of names) {
+      const m = roster.members[n];
+      if (!m || m.role === 'coordinator') throw new Error('no such worker: ' + n);
+      let r = { stopped: false };
+      if (m.key) r = await bestEffortBridge('POST', '/agent/stop', { key: m.key });
+      Store.updateRoster(dir, ro => {
+        if (ro.members[n]) { ro.members[n].status = 'paused'; ro.members[n].last_seen_session_status = 'paused'; }
+      });
+      results.push({ name: n, stopped: !!r.stopped });
+    }
+    if (flags.json) console.log(JSON.stringify(results));
+    else results.forEach(x => console.log('paused ' + x.name + (x.stopped ? ' (stopped running turn)' : '')));
+    return 0;
+  },
+
+  async resume(flags, rest) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const target = String(rest[0] || '').trim().toLowerCase();
+    if (!target) throw new Error('usage: gemini-agent swarm resume --dir <dir> <worker>');
+    const roster = Store.readRoster(dir);
+    const m = roster.members && roster.members[target];
+    if (!m || m.role === 'coordinator') throw new Error('no such worker: ' + target);
+    if (m.status === 'killed') throw new Error('worker "' + target + '" is killed');
+    if (m.key) await call('resume', { key: m.key });
+    Store.updateRoster(dir, ro => {
+      if (ro.members[target]) { ro.members[target].status = 'active'; ro.members[target].backoff_until = 0; }
+    });
+    if (flags.json) console.log(JSON.stringify({ name: target, status: 'active' }));
+    else console.log('resumed ' + target);
+    return 0;
+  },
+
+  async kill(flags, rest) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    const target = String(rest[0] || '').trim().toLowerCase();
+    if (!target) throw new Error('usage: gemini-agent swarm kill --dir <dir> <worker|all>');
+    const roster = Store.readRoster(dir);
+    const names = target === 'all'
+      ? Object.values(roster.members || {}).filter(m => m.role !== 'coordinator' && m.status !== 'killed').map(m => m.name)
+      : [target];
+    const results = [];
+    for (const n of names) {
+      const m = roster.members[n];
+      if (!m || m.role === 'coordinator') throw new Error('no such worker: ' + n);
+      let r = { closed: false };
+      if (m.key) r = await bestEffortBridge('POST', '/agent/close', { key: m.key, forget: !!flags.forget });
+      Store.updateRoster(dir, ro => {
+        if (ro.members[n]) {
+          ro.members[n].status = 'killed';
+          ro.members[n].open = false;
+          ro.members[n].killed_at = Store.nowIso();
+        }
+      });
+      results.push({ name: n, closed: !!r.closed });
+    }
+    if (flags['close-swarm']) {
+      Store.unregisterSwarm(dir, STATE);
+      await bestEffortBridge('POST', '/swarm/unregister', { dir });
+    }
+    if (flags.json) console.log(JSON.stringify(results));
+    else results.forEach(x => console.log('killed ' + x.name + (x.closed ? ' (tab closed)' : '')));
+    return 0;
+  },
+
+  async close(flags) {
+    const dir = Store.resolveSwarmDir(flags.dir, STATE);
+    await SWARM_CMDS.kill(Object.assign({}, flags, { 'close-swarm': true }), ['all']);
+    if (!flags.json) console.log('swarm unregistered (files preserved at ' + dir + ')');
+    return 0;
+  },
+
+  async flush(flags) {
+    const body = flags.dir ? { dir: Store.resolveSwarmDir(flags.dir, STATE) } : {};
+    const res = await apiRequest('POST', '/swarm/flush', body);
+    if (flags.json) console.log(JSON.stringify(res));
+    else console.log(JSON.stringify(res, null, 2));
+    return 0;
+  },
+
+  async ls(flags) {
+    const reg = Store.listRegisteredSwarms(STATE);
+    const items = reg.map(x => {
+      try {
+        const r = Store.readRoster(x.dir);
+        const workers = Object.values(r.members || {}).filter(m => m.role !== 'coordinator');
+        return {
+          dir: x.dir,
+          id: r.id,
+          model: r.config && r.config.default_model,
+          head: Store.boardHead(x.dir),
+          workers: workers.length,
+          active: workers.filter(w => w.status === 'active').length,
+          goal: r.goal || ''
+        };
+      } catch {
+        return { dir: x.dir, id: path.basename(x.dir), missing: true };
+      }
+    });
+    if (flags.json) { console.log(JSON.stringify(items)); return 0; }
+    if (!items.length) { console.log('(no registered swarms)'); return 0; }
+    for (const s of items) {
+      if (s.missing) console.log(`  ${s.id.padEnd(20)} (missing roster)  ${s.dir}`);
+      else console.log(`  ${s.id.padEnd(20)} ${(s.model || '-').padEnd(8)} head=#${String(s.head).padEnd(4)} workers=${s.active}/${s.workers}  ${s.dir}`);
+    }
+    return 0;
+  }
+};
+
+// ---- Core single-session commands ------------------------------------------
+const COMMANDS = {
+  async run(flags, rest) {
+    const args = { objective: text(rest[0]), model: flags.model || defaultRunModel(), mode: flags.mode || 'task', name: flags.name || '', mention: flags.connectors !== undefined ? flags.connectors : defaultConnectors() };
+    if (flags['max-turns'] !== undefined) args.maxTurns = Math.max(0, Math.floor(Number(flags['max-turns']) || 0));
+    const r = await call('start', args);
+    note('session ' + idOf(r.key) + ' started: model ' + r.model + ', connectors ' + (r.connectors.join(' + ') || 'none') + (r.picked || !r.connectors.length ? '' : ' (NOT attached: the @ menu did not offer them)') + ', ' + r.url);
+    if (flags.detach) { console.log(flags.json ? JSON.stringify({ session: idOf(r.key), url: r.url, model: r.model, connectors: r.connectors, attached: !!r.picked }) : idOf(r.key)); return 0; }
+    return wait(r.key, flags, 0);
+  },
+  async send(flags, rest) {
+    const key = keyOf(rest[0]);
+    const r = await call('send', { key, text: text(rest[1]), objective: flags.goal, model: flags.model });
+    note((r.wasRunning ? 'steered a running turn' : 'sent') + ' as turn ' + r.turn);
+    if (flags.detach) { if (flags.json) console.log(JSON.stringify({ session: idOf(key), turn: r.turn, steered: !!r.wasRunning, attached: !!r.picked })); return 0; }
+    return wait(key, flags, r.turn);
+  },
+  async wait(flags, rest) { return wait(keyOf(rest[0]), flags, 0); },
+  async status(flags, rest) {
+    const key = keyOf(rest[0]);
+    const s = await call('status', { key });
+    if (flags.json) { console.log(JSON.stringify(s)); return 0; }
+    console.log(header(key, s.goal));
+    console.log('page: ' + (s.page ? (s.page.busy ? 'running' : 'idle') + (s.page.asking ? ', waiting for Allow' : '') + (s.page.waiting ? ', ' + s.page.waiting : '') : s.open ? 'open, not answering' : 'closed'));
+    if (s.page && s.page.text) console.log('\n' + s.page.text.slice(-1500));
+    return 0;
+  },
+  async result(flags, rest) {
+    const key = keyOf(rest[0]);
+    const s = await call('status', { key });
+    if (flags.json) { console.log(JSON.stringify({ session: idOf(key), status: s.goal.status, turns: s.goal.turns, note: s.goal.note, replies: s.goal.replies || [] })); return 0; }
+    console.log(header(key, s.goal) + '\n\n' + (flags.all ? replies(s.goal, 0) : ((s.goal.replies || []).slice(-1)[0] || { text: '' }).text));
+    return 0;
+  },
+  async list(flags) {
+    const list = (await call('list')).sessions.filter(s => flags.all || s.agent).sort((a, b) => b.lastSentAt - a.lastSentAt);
+    if (flags.json) { console.log(JSON.stringify(list)); return 0; }
+    for (const s of list) {
+      console.log([idOf(s.key), s.status.padEnd(14), ('turn ' + s.turns).padEnd(8), (s.open ? 'open' : 'closed').padEnd(6), (s.name || s.objective.replace(/\s+/g, ' ')).slice(0, 60)].join('  '));
+    }
+    return 0;
+  },
+  async stop(flags, rest) {
+    const r = await call('stop', { key: keyOf(rest[0]) });
+    if (flags.json) console.log(JSON.stringify({ session: idOf(keyOf(rest[0])), stopped: !!r.stopped }));
+    note(r.stopped ? 'stopped the running reply; goal paused' : 'nothing was running; goal paused');
+    return 0;
+  },
+  async resume(flags, rest) {
+    const key = keyOf(rest[0]);
+    await call('resume', { key });
+    note('resumed');
+    if (flags.detach) { if (flags.json) console.log(JSON.stringify({ session: idOf(key) })); return 0; }
+    return wait(key, flags, 0);
+  },
+  async close(flags, rest) {
+    const r = await call('close', { key: keyOf(rest[0]), forget: !!flags.forget });
+    if (flags.json) console.log(JSON.stringify({ session: idOf(keyOf(rest[0])), closed: !!r.closed, forgotten: !!flags.forget }));
+    note((r.closed ? 'page closed' : 'page was not open') + (flags.forget ? '; session record dropped' : '; "resume" opens it again'));
+    return 0;
+  },
+  async board(flags, rest) {
+    const sub = BOARD_CMDS[rest[0]];
+    if (!sub || flags.help) { console.log(USAGE); return sub || flags.help ? 0 : 1; }
+    return sub(flags, rest.slice(1));
+  },
+  async swarm(flags, rest) {
+    const sub = SWARM_CMDS[rest[0]];
+    if (!sub || flags.help) { console.log(USAGE); return sub || flags.help ? 0 : 1; }
+    return sub(flags, rest.slice(1));
+  }
+};
+COMMANDS['reload-extension'] = async function () {
+  const before = (await call('reload')).version;
+  const disk = JSON.parse(fs.readFileSync(path.join(__dirname, '../extension/manifest.json'), 'utf8')).version;
+  for (let i = 0; i < 30; i++) {
+    await sleep(2000);
+    try { await call('list'); note('reloaded: was ' + before + ', the folder has ' + disk); return 0; } catch (e) { }
+  }
+  throw new Error('the extension did not come back within a minute');
+};
+COMMANDS.steer = COMMANDS.send;
+
+(async function () {
+  const { flags, rest } = parse(process.argv.slice(2));
+  const cmd = COMMANDS[rest[0]];
+  if (!cmd || flags.help) { console.log(USAGE); process.exit(cmd || flags.help ? 0 : 1); }
+  // exit only once the output is written: a pipe still holding part of it would lose the rest
+  try { const code = await cmd(flags, rest.slice(1)); process.stdout.write('', () => process.exit(code)); }
+  catch (e) { note('error: ' + e.message); process.exit(1); }
+})();

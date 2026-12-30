@@ -1,0 +1,77 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>model-response, user-query { display: block; } [contenteditable] { border: 1px solid #999; min-height: 40px; width: 500px; }</style></head><body>
+<!-- A stand-in for the Gemini page as an agent session sees it: a new chat at /app with a Chat/Task
+     switch, a conversation address after the first message, and conversations that survive a reload. -->
+<div id="switch"></div>
+<button data-test-id="bard-mode-menu-button">Carbon</button>
+<div id="chat"></div>
+<div class="ql-editor" contenteditable="true" role="textbox"></div>
+<button id="send" aria-label="Send message">Send</button>
+<gem-icon-button class="stop" style="display:none"><button aria-label="Stop response">Stop</button></gem-icon-button>
+<div id="menu" role="listbox" style="display:none"><div role="option">Workspace Tools</div><div role="option">LocalMCP</div></div>
+<script>
+  var REPLIES = [
+    '先看了环境，做了一半，还没做完。',
+    '全部做完并验证。\nGOAL_STATUS: COMPLETE',
+    '改了 a.txt 和 b.txt。',
+    '复核过，仍然全部满足。\nGOAL_STATUS: COMPLETE'
+  ];
+  function convId() { var m = /\/app\/([0-9a-f]+)/.exec(location.pathname); return m ? m[1] : ''; }
+  function load() { return JSON.parse(localStorage.getItem('conv:' + convId()) || '[]'); }
+  var chat = document.getElementById('chat'), editor = document.querySelector('.ql-editor'), menu = document.getElementById('menu');
+  var stop = document.querySelector('gem-icon-button.stop');
+  if (!convId()) {
+    ['Chat', 'Task'].forEach(function (name) {
+      var b = document.createElement('button');
+      b.textContent = name;
+      b.setAttribute('aria-pressed', name === 'Chat' ? 'true' : 'false');
+      b.addEventListener('click', function () {
+        document.querySelectorAll('#switch button').forEach(function (o) { o.setAttribute('aria-pressed', o === b ? 'true' : 'false'); });
+      });
+      document.getElementById('switch').appendChild(b);
+    });
+  }
+  function draw(m) {
+    var q = document.createElement('user-query');
+    m.chips.forEach(function (c) { var s = document.createElement('span'); s.setAttribute('data-at-mention-chip', 'true'); s.textContent = c; q.appendChild(s); });
+    q.appendChild(document.createTextNode(' ' + m.text.slice(0, 80)));
+    chat.appendChild(q);
+    var wrap = document.createElement('model-response');
+    var md = document.createElement('div');
+    md.className = 'markdown';
+    wrap.appendChild(md);
+    chat.appendChild(wrap);
+    function done() { md.innerText = m.reply; stop.style.display = 'none'; }
+    if (Date.now() >= m.doneAt) return done();
+    var dots = document.createElement('thinking-dots-animation');
+    wrap.appendChild(dots);
+    stop.style.display = '';
+    setTimeout(function () { dots.remove(); done(); }, m.doneAt - Date.now());
+  }
+  load().forEach(draw);
+  editor.addEventListener('input', function () { menu.style.display = /@[\w ]*$/.test(editor.innerText.trim()) ? 'block' : 'none'; });
+  menu.addEventListener('click', function (e) {
+    var kept = Array.prototype.map.call(editor.querySelectorAll('.chip'), function (c) { return c.outerHTML + '&nbsp;'; }).join('');
+    editor.innerHTML = kept + '<span class="chip" contenteditable="false">@' + e.target.textContent + '</span>&nbsp;';
+    menu.style.display = 'none';
+  });
+  document.getElementById('send').addEventListener('click', function () {
+    var pressed = document.querySelector('#switch button[aria-pressed="true"]');
+    if (!convId()) {
+      var id = Array.prototype.map.call(crypto.getRandomValues(new Uint8Array(8)), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+      history.pushState({}, '', '/app/' + id);
+      document.getElementById('switch').textContent = '';
+    }
+    var list = load();
+    var m = {
+      chips: Array.prototype.map.call(editor.querySelectorAll('.chip'), function (c) { return c.textContent.replace(/^@/, ''); }),
+      text: editor.innerText, mode: pressed ? pressed.textContent : '',
+      reply: REPLIES[Math.min(list.length, REPLIES.length - 1)], doneAt: Date.now() + 1500
+    };
+    list.push(m);
+    localStorage.setItem('conv:' + convId(), JSON.stringify(list));
+    editor.innerHTML = '';
+    draw(m);
+  });
+</script>
+</body></html>
